@@ -39,7 +39,7 @@ export const erro = (text, opts) => paint(text, PALETTE.erro, opts);
 
 // Símbolos Unicode minimalistas
 export const SYM = {
-  diamante: "◈",
+  diamante: "◇",
   ponto: "●",
   seta: "›",
   traco: "─",

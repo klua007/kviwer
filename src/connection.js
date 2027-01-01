@@ -4,6 +4,7 @@
  * condição necessária para receber mídias de visualização única.
  */
 import readline from "node:readline";
+import pino from "pino";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -13,7 +14,7 @@ import makeWASocket, {
 import { AUTH_DIR } from "./config.js";
 import { load } from "./loader.js";
 import { setConnectedJid } from "./owner.js";
-import { errorLog, eventLog, infoLog, successLog, warningLog } from "./utils/logger.js";
+import { errorLog, infoLog, successLog, warningLog } from "./utils/logger.js";
 
 const FATAL = new Set([
   DisconnectReason.loggedOut,
@@ -34,33 +35,22 @@ function question(prompt) {
 
 const onlyNumbers = (value) => String(value || "").replace(/\D/g, "");
 
-export async function connect() {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-  const registered = Boolean(state.creds.registered);
-
-  // Primeiro pareamento como Web (Android dá bad-request no código);
-  // a partir do próximo start entra como Android para receber view-once.
-  const phoneNumber = registered
-    ? ""
-    : onlyNumbers(await question("Número do bot (com DDI, ex.: +5511912345678): "));
-
-  infoLog("Conectando ao WhatsApp");
-
-  const socket = makeWASocket({
-    auth: state,
-    version,
-    browser: registered ? Browsers.android("Chrome") : Browsers.macOS("Chrome"),
-    autoConnect: false,
-    emitOwnEvents: false,
-    markOnlineOnConnect: false,
-    syncFullHistory: false,
-    shouldSyncHistoryMessage: () => false,
+/**
+ * Logger do Baileys via Pino: silencioso por padrão.
+ * Diagnósticos internos só aparecem com DEBUG=true.
+ * Não toca no console global — apenas o pino do Baileys.
+ */
+export function createBaileysLogger() {
+  return pino({
+    level: process.env.DEBUG === "true" ? "debug" : "silent",
   });
+}
 
-  socket.ev.on("creds.update", saveCreds);
-  load(socket);
-
+/**
+ * Regista o handler de connection.update num socket.
+ * Separado de connect() para ser testável sem parear de verdade.
+ */
+export function wireConnectionUpdates(socket, { phoneNumber = "", reconnect } = {}) {
   let pairingRequested = false;
   let reconnecting = false;
 
@@ -81,8 +71,8 @@ export async function connect() {
 
     if (update.connection === "open") {
       setConnectedJid(socket.user?.id);
-      successLog("Conectado");
-      infoLog("Salvamento de view-once ativo → chat privado");
+      successLog("Online");
+      infoLog("Sistema operacional");
       return;
     }
 
@@ -99,10 +89,49 @@ export async function connect() {
 
     reconnecting = true;
     infoLog("Reconectando");
-    setTimeout(() => {
+    if (typeof reconnect === "function") {
+      setTimeout(() => {
+        reconnecting = false;
+        reconnect().catch((error) => errorLog(`Falha ao reconectar: ${error.message}`));
+      }, 5000);
+    } else {
       reconnecting = false;
-      connect().catch((error) => errorLog(`Falha ao reconectar: ${error.message}`));
-    }, 5000);
+    }
+  });
+}
+
+export async function connect() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+  const registered = Boolean(state.creds.registered);
+
+  // Primeiro pareamento como Web (Android dá bad-request no código);
+  // a partir do próximo start entra como Android para receber view-once.
+  const phoneNumber = registered
+    ? ""
+    : onlyNumbers(await question("Número do bot (com DDI, ex.: +5511912345678): "));
+
+  // Logger do Baileys via Pino: silencioso por padrão.
+  // Diagnósticos internos só aparecem com DEBUG=true.
+  const baileysLogger = createBaileysLogger();
+
+  const socket = makeWASocket({
+    auth: state,
+    version,
+    logger: baileysLogger,
+    browser: registered ? Browsers.android("Chrome") : Browsers.macOS("Chrome"),
+    autoConnect: false,
+    emitOwnEvents: false,
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    shouldSyncHistoryMessage: () => false,
+  });
+
+  socket.ev.on("creds.update", saveCreds);
+  load(socket);
+  wireConnectionUpdates(socket, {
+    phoneNumber,
+    reconnect: () => connect(),
   });
 
   await socket.connect();
