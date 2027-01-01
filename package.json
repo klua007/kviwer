@@ -1,0 +1,15 @@
+{
+  "name": "kviwer",
+  "version": "1.0.0",
+  "description": "Base mínima de bot WhatsApp: responde só ao número conectado e espelha toda mídia de visualização única para o dono",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node ./src/index.js",
+    "test": "node --test src/test/*.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "baileys": "7.4.0"
+  }
+}

@@ -1,14 +1,14 @@
 /**
- * PEÇA CIRÚRGICA para o Takeshi Bot (v9.3.0 / Baileys 7.4.0).
- * Salve este arquivo como: src/middlewares/viewOnceMirror.js
- *
- * Requer apenas OWNER_JID em src/config.js e a chamada handleViewOnceUpsert()
- * em src/loader.js, logo após captureViewOnce(socket, event).
+ * Função de salvamento permanente de mídias de visualização única.
+ * Sempre ativa: captura qualquer viewOnce recebida e envia como mídia normal
+ * exclusivamente para o JID do número conectado (dono). Nunca responde no
+ * chat de origem.
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import { OWNER_JID } from "../config.js";
-import { download, getExtensionFromMimeType } from "../utils/index.js";
+import { SAVE_VIEW_ONCE } from "../config.js";
+import { getOwnerTargetJid } from "../owner.js";
+import { download, getExtensionFromMimeType } from "../utils/download.js";
 import { errorLog, infoLog, warningLog } from "../utils/logger.js";
 import {
   getReadyViewOnceMessage,
@@ -25,15 +25,41 @@ const CONTEXTS = {
   stickerMessage: ["sticker", "webp", "image/webp"],
   documentMessage: ["document", "bin", "application/octet-stream"],
 };
-const MAX_BYTES = 64 * 1024 * 1024;
-const seen = new Map();
 
-// ===== 1) DETECÇÃO (gatilho) =====
+const MAX_BYTES = 64 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT_MS = 90_000;
+const SEND_DELAY_MS = 350;
+const seen = new Map();
+let queue = Promise.resolve();
+
+function enqueue(task) {
+  const next = queue.then(async () => {
+    try {
+      await task();
+    } catch (error) {
+      errorLog(`[SALVAMENTO] falha no envio: ${error.message}`);
+    } finally {
+      await new Promise((resolve) => setTimeout(resolve, SEND_DELAY_MS));
+    }
+  });
+  queue = next.catch(() => {});
+  return queue;
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`download excedeu ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function detectViewOnce(event) {
   const found = viewOnceFromEvent(event);
   if (found) return found;
 
-  // Fallback para tipos fora da lista padrão do viewOnceCache
   const { message, viewOnce } = unwrapMessageContent(event?.message);
   if (!message || (!viewOnce && !event?.key?.isViewOnce)) return null;
 
@@ -47,12 +73,16 @@ function detectViewOnce(event) {
   return { type, content };
 }
 
+/** Gatilho chamado no messages.upsert, após captureViewOnce() */
 export function handleViewOnceUpsert(socket, event) {
   try {
-    if (!socket?.sendMessage || event?.key?.fromMe || !event?.key?.id) return;
+    if (!SAVE_VIEW_ONCE || !socket?.sendMessage || event?.key?.fromMe || !event?.key?.id) {
+      return;
+    }
 
-    if (!OWNER_JID || !OWNER_JID.includes("@")) {
-      warningLog("[ESPELHO] configure OWNER_JID em src/config.js");
+    const target = getOwnerTargetJid();
+    if (!target?.includes("@")) {
+      warningLog("[SALVAMENTO] aguardando identificação do número conectado...");
       return;
     }
 
@@ -64,22 +94,20 @@ export function handleViewOnceUpsert(socket, event) {
     const detected = detectViewOnce(event);
     if (!detected) return;
 
-    // Não bloqueia o loop de eventos; erros ficam contidos aqui.
-    sendViewOnceToOwner(socket, event, detected).catch((err) =>
-      errorLog(`[ESPELHO] ${err.message}`),
+    sendViewOnceToOwner(socket, event, detected, target).catch((error) =>
+      errorLog(`[SALVAMENTO] ${error.message}`),
     );
-  } catch (err) {
-    errorLog(`[ESPELHO] ${err.message}`);
+  } catch (error) {
+    errorLog(`[SALVAMENTO] ${error.message}`);
   }
 }
 
-// ===== 2) FUNÇÃO DE ENVIO (destino único: JID privado do dono) =====
-export async function sendViewOnceToOwner(socket, event, { type, content }) {
+/** Envia a mídia revelada (permanente) somente para o JID privado do dono */
+export async function sendViewOnceToOwner(socket, event, { type, content }, target) {
   const chatJid = event.key?.remoteJid;
   const id = event.key?.id;
 
-  // Espera o updateMediaMessage agendado por captureViewOnce() preencher
-  // url/directPath no cache antes de baixar.
+  // Espera o updateMediaMessage agendado por captureViewOnce() no loader.js
   const cached = await getReadyViewOnceMessage({ chatJid, id, type });
   const ready =
     cached && (hasMediaLocation(cached) || hasUsableMediaKey(cached) || cached.text)
@@ -91,10 +119,12 @@ export async function sendViewOnceToOwner(socket, event, { type, content }) {
   // Texto temporário não passa por download()
   if (type === "extendedTextMessage" || type === "conversation") {
     if (!ready?.text) return;
-    await socket.sendMessage(OWNER_JID, {
-      text: `${header}\n\n${ready.text.slice(0, 6000)}`,
-    });
-    infoLog(`[ESPELHO] texto temporário → ${OWNER_JID}`);
+    await enqueue(() =>
+      socket.sendMessage(target, {
+        text: `${header}\n\n${ready.text.slice(0, 6000)}`,
+      }),
+    );
+    infoLog(`[SALVAMENTO] texto temporário → ${target}`);
     return;
   }
 
@@ -106,15 +136,17 @@ export async function sendViewOnceToOwner(socket, event, { type, content }) {
   const mime = ready?.mimetype || defaultMime;
   const name = `view-once-${randomUUID()}`;
 
-  // Usa a função oficial de download do Takeshi (src/utils/index.js:274)
-  const filePath = await download(event, name, context, ext, socket);
+  const filePath = await withTimeout(
+    download(event, name, context, ext, socket),
+    DOWNLOAD_TIMEOUT_MS,
+  );
   if (!filePath) return;
 
   try {
     const buffer = await fs.readFile(filePath);
     if (!buffer.length || buffer.length > MAX_BYTES) return;
 
-    // Payload montado do zero: sem viewOnce, sem wrapper, sem contextInfo
+    // Payload limpo: sem viewOnce, sem wrapper, sem contextInfo do original
     const caption = `${header}\nTipo: ${type}`;
     const payload =
       context === "image"
@@ -136,18 +168,20 @@ export async function sendViewOnceToOwner(socket, event, { type, content }) {
                   fileName: ready?.fileName || `${name}.${ext}`,
                 };
 
-    try {
-      await socket.sendMessage(OWNER_JID, payload);
-    } catch {
-      // Codec rejeitado / mídia corrompida: ainda entrega o arquivo ao dono
-      await socket.sendMessage(OWNER_JID, {
-        document: buffer,
-        mimetype: mime,
-        fileName: `${name}.${ext}`,
-      });
-    }
+    await enqueue(async () => {
+      try {
+        await socket.sendMessage(target, payload);
+      } catch {
+        // Codec rejeitado ou mídia corrompida: ainda salva como documento
+        await socket.sendMessage(target, {
+          document: buffer,
+          mimetype: mime,
+          fileName: `${name}.${ext}`,
+        });
+      }
+    });
 
-    infoLog(`[ESPELHO] ${type} (${buffer.length} bytes) → ${OWNER_JID}`);
+    infoLog(`[SALVAMENTO] ${type} (${buffer.length} bytes) → ${target}`);
   } finally {
     await fs.unlink(filePath).catch(() => {});
   }

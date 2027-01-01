@@ -1,70 +1,74 @@
-# Peça cirúrgica — Espelho de View-Once para o Takeshi Bot
+# Kviwer — Base mínima + salvamento de view-once
 
-Este repositório contém **apenas a peça da automação**, não o bot completo:
-`src/middlewares/viewOnceMirror.js`.
+Projeto enxuto e **rodável sozinho** (100 KB, 12 arquivos), construído sobre a
+base do [Takeshi Bot](https://github.com/guiireal/takeshi-bot) (v9.3.0 / Baileys 7.4.0):
+reusa só o que importa para **ligar o bot e manter a função de salvamento sempre
+ativa**.
 
-Aplique no seu Takeshi Bot já instalado seguindo exatamente os 3 pontos abaixo
-(numeração conferida no `guiireal/takeshi-bot` v9.3.0 / Baileys 7.4.0).
+## Como ele funciona
 
-## 1. `src/config.js` — após a linha 24
+- **Responde SOMENTE ao número conectado (dono)**. Comandos: `/status`, `/ping`, `/ajuda`.
+  Qualquer outra mensagem é ignorada — nunca há resposta na conversa de origem.
+- **Interceptação global de mídias temporárias (sempre ligada)**: em cada
+  `messages.upsert` o bot captura qualquer `viewOnce: true` — foto, vídeo, áudio/nota
+  de voz e texto temporário, **de qualquer chat** —, remove a flag de visualização
+  única e reenvia **como arquivo comum e permanente**, com destino **exclusivo** ao JID
+  privado do dono. Zero resposta na origem.
 
-Linha 24 original:
-```js
-export const OWNER_LID = "12345678901234567890@lid";
+## Estrutura
+
+```
+src/index.js                    entrada (node ./src/index.js)
+src/connection.js               pareamento por código + login Android (recebe view-once)
+src/loader.js                   eventos: /status do dono + captureViewOnce + Mirror
+src/owner.js                    identifica o número conectado e o destino exclusivo
+src/config.js                   OWNER_JID (vazio = auto), SAVE_VIEW_ONCE = true
+src/middlewares/viewOnceMirror.js   espelhamento (detect → download → envio sem viewOnce)
+src/utils/viewOnceCache.js       cache/desembrulhamento (da base Takeshi)
+src/utils/download.js           download() simplificado (da base Takeshi)
+src/utils/logger.js
+src/test/bot.test.js            testes do bot (5/5)
 ```
 
-Cole logo abaixo, trocando pelo seu JID real:
-```js
-export const OWNER_JID = "5511999999999@s.whatsapp.net";
-```
-
-## 2. Arquivo novo `src/middlewares/viewOnceMirror.js`
-
-Copie o conteúdo de `src/middlewares/viewOnceMirror.js` deste repositório para
-`src/middlewares/viewOnceMirror.js` do seu Takeshi Bot. Ele contém:
-
-- `handleViewOnceUpsert(socket, event)` — **o gatilho/detecção** (item 1);
-- `sendViewOnceToOwner(socket, event, detected)` — **a função de envio** (item 2),
-  que usa `download()` de `src/utils/index.js:274` e envia somente para `OWNER_JID`.
-
-## 3. `src/loader.js` — 2 inserções
-
-**a) Import:** após a linha 17 (`import { onMessage } from "./middlewares/onMessage.js";`):
-```js
-import { handleViewOnceUpsert } from "./middlewares/viewOnceMirror.js";
-```
-
-**b) Gatilho dentro de `messages.upsert`:** localize a linha
-`captureViewOnce(socket, event);` (linha 120 no original; vira 121 depois do import)
-e cole na linha seguinte:
-```js
-      // [ESPELHO] detecta viewOnce e reenvia só para OWNER_JID
-      handleViewOnceUpsert(socket, event);
-```
-
-Fica assim:
-```js
-      resolveStealthRetry(event);
-      captureViewOnce(socket, event);
-      // [ESPELHO] detecta viewOnce e reenvia só para OWNER_JID
-      handleViewOnceUpsert(socket, event);
-      rememberAudioSticker(event.key?.remoteJid, event.key?.id, event.message);
-```
-
-A ordem importa: `captureViewOnce()` popula `viewOnceCache` e agenda o
-`updateMediaMessage` que `sendViewOnceToOwner()` aguarda antes de baixar.
-
-## Dependências de sistema no Termux (se ainda não tiver)
+## Instalação no Termux
 
 ```bash
-pkg install -y ffmpeg libwebp libjpeg-turbo zlib
+pkg update -y && pkg upgrade -y
+pkg install -y git nodejs-lts ffmpeg libwebp libjpeg-turbo zlib && termux-setup-storage
+# nodejs-lts = Node 26, obrigatório para Baileys 7.4.0
+
+git clone <seu-repo> kviwer && cd kviwer
+npm install
+npm start
 ```
 
-`nodejs-lts` (Node >= 26) já é exigido pelo seu Takeshi Bot.
+## Primeiro uso (pareamento)
 
-## Nota sobre o WhatsApp
+1. O primeiro `npm start` pede o **número do bot (com DDI)** e mostra um **código**.
+2. No WhatsApp: **Configurações → Aparelhos conectados → Conectar com número de telefone**.
+3. Digite o código.
+4. **Reinicie**: `Ctrl+C` e `npm start` novamente. A partir desse segundo start o
+   socket entra como **Android** — condição obrigatória para o WhatsApp entregar
+   mídias `view-once`. A sessão fica persistida em `assets/auth/`.
 
-A mídia de visualização única só é entregue quando a sessão está conectada como
-**Android** (`Browsers.android("Chrome")` no `src/connection.js`, após o segundo
-`npm start`). Se o servidor retiver o corpo, o `captureViewOnce()` pede o reenvio
-ao celular via `requestPlaceholderResend` e o gatilho captura esse reenvio.
+## Configuração
+
+`src/config.js`:
+
+- `OWNER_JID = ""` → usa automaticamente o número conectado. Para fixar, coloque o
+  JID completo: `"5511999999999@s.whatsapp.net"`.
+- `SAVE_VIEW_ONCE = true` → função de salvamento **sempre ligada**.
+
+## Robustez Termux
+
+- `try-catch` em detecção, download e envio: mídia corrompida ou com codec inválido
+  não derruba o bot (a mídia ainda é salva como `document`).
+- Limite de 64 MB por arquivo, fila serial com 350 ms entre envios e timeout de
+  90 s no download — evita bloqueio de conexão com a sessão do WhatsApp.
+- Dedupe por `chatJid:id` e `unhandledRejection`/`uncaughtException` logados.
+
+## Testes
+
+```bash
+npm test   # 5/5: comandos do dono, imagem/vídeo/áudio/texto, reupload pendente, erro no download
+```
