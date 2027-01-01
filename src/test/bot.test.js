@@ -7,7 +7,8 @@ import { load } from "../loader.js";
 import { setConnectedJid } from "../owner.js";
 import { __clearViewOnceCache, attachViewOncePending, rememberViewOnceMessage } from "../utils/viewOnceCache.js";
 
-const CONNECTED = "5511999999999@s.whatsapp.net";
+const CONNECTED = "5511999999999:25@s.whatsapp.net"; // ":25" = dispositivo linkado
+const CONNECTED_BASE = "5511999999999@s.whatsapp.net";
 const GROUP = "123456789012345678@g.us";
 const OTHER = "5511888888888@s.whatsapp.net";
 
@@ -69,9 +70,10 @@ test("responde só ao número conectado (/status) e ignora comandos de outros ch
   );
   await wait(300);
 
-  assert.equal(socket.sent.length, 1);
-  assert.equal(socket.sent[0].jid, CONNECTED);
-  assert.match(socket.sent[0].payload.text, /SEMPRE LIGADO/);
+    assert.equal(socket.sent.length, 1);
+    // O dono envia do dispositivo linkado (":25"); o bot responde nesse mesmo chat
+    assert.equal(socket.sent[0].jid, CONNECTED);
+    assert.match(socket.sent[0].payload.text, /SEMPRE LIGADO/);
 });
 
 test("espelha imagem view-once para o dono, sem flag viewOnce e sem resposta no grupo", async () => {
@@ -84,7 +86,7 @@ test("espelha imagem view-once para o dono, sem flag viewOnce e sem resposta no 
   await wait();
 
   assert.equal(socket.sent.length, 1);
-  assert.equal(socket.sent[0].jid, OWNER_JID === "" ? CONNECTED : OWNER_JID);
+  assert.equal(socket.sent[0].jid, OWNER_JID === "" ? CONNECTED_BASE : OWNER_JID);
   assert.ok(Buffer.isBuffer(socket.sent[0].payload.image));
   assert.equal(socket.sent[0].payload.viewOnce, undefined);
 });
@@ -103,7 +105,7 @@ test("espelha vídeo, áudio e texto temporário apenas para o dono", async () =
   assert.ok(types.includes("video"));
   assert.ok(types.includes("audio"));
   assert.ok(socket.sent.some((s) => s.payload.text?.includes("texto temporário secreto")));
-  assert.ok(socket.sent.every((s) => s.jid === (OWNER_JID === "" ? CONNECTED : OWNER_JID)));
+  assert.ok(socket.sent.every((s) => s.jid === (OWNER_JID === "" ? CONNECTED_BASE : OWNER_JID)));
 });
 
 test("aguarda o reupload pendente do captureViewOnce antes de baixar", async () => {
