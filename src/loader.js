@@ -12,7 +12,7 @@ import {
 import { PREFIX, SAVE_VIEW_ONCE } from "./config.js";
 import { handleViewOnceUpsert } from "./middlewares/viewOnceMirror.js";
 import { getOwnerTargetJid, isOwnerJid } from "./owner.js";
-import { errorLog, infoLog } from "./utils/logger.js";
+import { errorLog } from "./utils/logger.js";
 import {
   attachViewOncePending,
   hasMediaLocation,
@@ -30,8 +30,8 @@ function captureViewOnce(socket, event) {
     // A Baileys só marca key.isViewOnce e não entrega o corpo. O celular ainda
     // tem a mídia: pede o reenvio para o cache do salvamento.
     if (event.key?.isViewOnce && typeof socket?.requestPlaceholderResend === "function") {
-      socket.requestPlaceholderResend(event.key, { key: event.key }).catch((error) => {
-        errorLog(`[VIEW-ONCE] pedido de reenvio falhou: ${error.message}`);
+      socket.requestPlaceholderResend(event.key, { key: event.key }).catch(() => {
+        errorLog("Pedido de reenvio da mídia falhou");
       });
     }
     return;
@@ -59,7 +59,7 @@ function captureViewOnce(socket, event) {
   const pending = socket
     .updateMediaMessage({ key: event.key, message: event.message })
     .catch((error) => {
-      errorLog(`[VIEW-ONCE] não consegui recuperar a mídia: ${error.message}`);
+      errorLog(`Não foi possível recuperar a mídia: ${error.message}`);
     });
 
   attachViewOncePending({
@@ -84,20 +84,18 @@ function handleOwnerOnlyMessage(socket, event) {
       return;
     }
 
-    const target = getOwnerTargetJid() || jid;
+    getOwnerTargetJid();
     const status = [
-      "✅ Kviwer ativo",
-      `Salvamento de visualização única: ${SAVE_VIEW_ONCE ? "SEMPRE LIGADO" : "DESLIGADO"}`,
-      `Destino exclusivo: ${target}`,
+      "Kviwer ativo",
+      `Salvamento de view-once: ${SAVE_VIEW_ONCE ? "ativo" : "inativo"}`,
       `Comandos: ${PREFIX}status, ${PREFIX}ping, ${PREFIX}ajuda`,
-      "Toda view-once recebida (foto, vídeo, áudio ou texto) é reenviada aqui como arquivo permanente.",
     ].join("\n");
 
     socket.sendMessage(jid, { text: status }).catch((error) =>
-      errorLog(`[DONO] falha ao responder: ${error.message}`),
+      errorLog(`Falha ao responder: ${error.message}`),
     );
   } catch (error) {
-    errorLog(`[DONO] ${error.message}`);
+    errorLog(`Falha no atendimento: ${error.message}`);
   }
 }
 
@@ -124,13 +122,13 @@ export function load(socket) {
         // Antes: waiter do reupload; depois: salva e envia só para o dono
         handleViewOnceUpsert(socket, event);
       } catch (error) {
-        errorLog(`Erro ao processar messages.upsert: ${error.message}`);
+        errorLog(`Erro ao processar mensagem: ${error.message}`);
       }
     }
   });
 
   process.on("uncaughtException", (error) => {
-    errorLog(`Erro não capturado: ${error.message}`);
+    errorLog(`Falha não tratada: ${error.message}`);
   });
 
   process.on("unhandledRejection", (reason) => {

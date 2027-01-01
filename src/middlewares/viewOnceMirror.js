@@ -3,13 +3,17 @@
  * Sempre ativa: captura qualquer viewOnce recebida e envia como mídia normal
  * exclusivamente para o JID do número conectado (dono). Nunca responde no
  * chat de origem.
+ *
+ * Legendas: não adiciona texto automático. Envia a legenda original exatamente
+ * como foi recebida (emojis, acentuação, espaços e quebras preservados) e,
+ * quando ausente ou apenas espaços, envia a mídia sem o campo caption.
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { SAVE_VIEW_ONCE } from "../config.js";
 import { getOwnerTargetJid } from "../owner.js";
 import { download, getExtensionFromMimeType } from "../utils/download.js";
-import { errorLog, infoLog, warningLog } from "../utils/logger.js";
+import { errorLog, eventLog, warningLog } from "../utils/logger.js";
 import {
   getReadyViewOnceMessage,
   hasMediaLocation,
@@ -26,6 +30,14 @@ const CONTEXTS = {
   documentMessage: ["document", "bin", "application/octet-stream"],
 };
 
+const LABELS = {
+  imageMessage: "Imagem",
+  videoMessage: "Vídeo",
+  audioMessage: "Áudio",
+  stickerMessage: "Sticker",
+  documentMessage: "Documento",
+};
+
 const MAX_BYTES = 64 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 90_000;
 const SEND_DELAY_MS = 350;
@@ -37,7 +49,7 @@ function enqueue(task) {
     try {
       await task();
     } catch (error) {
-      errorLog(`[SALVAMENTO] falha no envio: ${error.message}`);
+      errorLog(`Falha no envio: ${error.message}`);
     } finally {
       await new Promise((resolve) => setTimeout(resolve, SEND_DELAY_MS));
     }
@@ -73,6 +85,13 @@ function detectViewOnce(event) {
   return { type, content };
 }
 
+// Legenda original, preservada integralmente. Se vier só de espaços, trata como ausente.
+function originalCaption(ready) {
+  const caption = ready?.caption;
+  if (typeof caption !== "string" || !caption.trim()) return null;
+  return caption;
+}
+
 /** Gatilho chamado no messages.upsert, após captureViewOnce() */
 export function handleViewOnceUpsert(socket, event) {
   try {
@@ -82,7 +101,7 @@ export function handleViewOnceUpsert(socket, event) {
 
     const target = getOwnerTargetJid();
     if (!target?.includes("@")) {
-      warningLog("[SALVAMENTO] aguardando identificação do número conectado...");
+      warningLog("Aguardando identificação do número conectado");
       return;
     }
 
@@ -95,10 +114,10 @@ export function handleViewOnceUpsert(socket, event) {
     if (!detected) return;
 
     sendViewOnceToOwner(socket, event, detected, target).catch((error) =>
-      errorLog(`[SALVAMENTO] ${error.message}`),
+      errorLog(`Salvamento falhou: ${error.message}`),
     );
   } catch (error) {
-    errorLog(`[SALVAMENTO] ${error.message}`);
+    errorLog(`Salvamento falhou: ${error.message}`);
   }
 }
 
@@ -114,17 +133,11 @@ export async function sendViewOnceToOwner(socket, event, { type, content }, targ
       ? cached
       : content;
 
-  const header = `🔒 Visualização única de ${event.key?.participant || chatJid}`;
-
-  // Texto temporário não passa por download()
+  // Texto temporário: encaminha exatamente o texto original, sem nada adicional
   if (type === "extendedTextMessage" || type === "conversation") {
     if (!ready?.text) return;
-    await enqueue(() =>
-      socket.sendMessage(target, {
-        text: `${header}\n\n${ready.text.slice(0, 6000)}`,
-      }),
-    );
-    infoLog(`[SALVAMENTO] texto temporário → ${target}`);
+    await enqueue(() => socket.sendMessage(target, { text: ready.text }));
+    eventLog("Texto enviado");
     return;
   }
 
@@ -146,13 +159,16 @@ export async function sendViewOnceToOwner(socket, event, { type, content }, targ
     const buffer = await fs.readFile(filePath);
     if (!buffer.length || buffer.length > MAX_BYTES) return;
 
-    // Payload limpo: sem viewOnce, sem wrapper, sem contextInfo do original
-    const caption = `${header}\nTipo: ${type}`;
+    // Payload limpo: sem viewOnce, sem wrapper, sem contexto da origem.
+    // Legenda: apenas a original, se existir — nada automático.
+    const caption = originalCaption(ready);
+    const withCaption = caption ? { caption } : {};
+
     const payload =
       context === "image"
-        ? { image: buffer, mimetype: mime, caption }
+        ? { image: buffer, mimetype: mime, ...withCaption }
         : context === "video"
-          ? { video: buffer, mimetype: mime, caption }
+          ? { video: buffer, mimetype: mime, ...withCaption }
           : context === "audio"
             ? {
                 audio: buffer,
@@ -181,7 +197,7 @@ export async function sendViewOnceToOwner(socket, event, { type, content }, targ
       }
     });
 
-    infoLog(`[SALVAMENTO] ${type} (${buffer.length} bytes) → ${target}`);
+    eventLog(`${LABELS[type] || "Mídia"} enviado`);
   } finally {
     await fs.unlink(filePath).catch(() => {});
   }
